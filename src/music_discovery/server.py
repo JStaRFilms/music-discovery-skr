@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import mimetypes
+import threading
 import subprocess
 from pathlib import Path
 
@@ -33,7 +34,7 @@ class SearchEngine:
         self._window_theme = None
 
     def _load(self):
-        if self._matrix is not None:
+        if self._matrix is not None and self._model is not None:
             return
         from .embed import embed_texts, load_clap  # noqa: F401  (kept for symmetry)
         from .settings import load_settings
@@ -44,10 +45,8 @@ class SearchEngine:
         self._dup_groups = duplicate_groups(self._matrix, self._meta)
         data_dir = self.db_path.parent.parent if self.db_path.parent.name == "index" else self.db_path.parent
         device_pref = load_settings(data_dir)["device"]
-        model, processor, device = load_clap(
-            config.PRIMARY_MODEL_ID, config.PRIMARY_MODEL_REVISION, device_pref=device_pref
-        )
-        self._model = (model, processor, device)
+        if self._model is None:
+            self._model = load_clap(config.PRIMARY_MODEL_ID, config.PRIMARY_MODEL_REVISION, device_pref=device_pref)
 
     @property
     def device(self) -> str:
@@ -222,7 +221,7 @@ class FeedbackIn(BaseModel):
 
 
 class SearchIn(BaseModel):
-    query: str
+    query: str = Field(min_length=1, max_length=500)
     # No model-side cap: cosine search over the local index can return any
     # count. 50 is a UI sanity bound, not a retrieval limit.
     top: int = Field(default=20, ge=1, le=50)
@@ -263,7 +262,7 @@ def excerpt_path(window_id: int, db_path: Path) -> Path:
         "-t", f"{max(row['end_seconds'] - row['start_seconds'], 1):.3f}",
         "-i", row["path"], "-ac", "1", "-ar", "48000", str(out),
     ]
-    proc = subprocess.run(cmd, capture_output=True, timeout=120)
+    proc = subprocess.run(cmd, capture_output=True, timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode != 0 or not out.exists():
         raise HTTPException(status_code=500, detail="excerpt extraction failed")
     return out
@@ -316,32 +315,32 @@ def create_app(engine: SearchEngine | None = None, db_path: Path = config.DB_PAT
                 setup_state.update(state="idle", message="Indexing stopped when the app closed. Run it again to resume; finished tracks are kept.")
         except (OSError, ValueError):
             pass
-    model_state: dict = {"state": "idle", "message": "", "baseline_bytes": 0}
+    from .settings import model_status
+
+    model_state = {"state": "idle", "message": ""}
+    job_lock = threading.Lock()
+
+    def require_ready():
+        if require_model_download and not model_status()["downloaded"]:
+            raise HTTPException(status_code=409, detail="Download and verify the search model first.")
+        if setup_state["state"] in ("inventory", "indexing"):
+            raise HTTPException(status_code=409, detail="Indexing in progress. Try again when it finishes.")
 
     def save_setup_state():
         try:
             setup_state_path.parent.mkdir(parents=True, exist_ok=True)
-            setup_state_path.write_text(_json.dumps(setup_state), encoding="utf-8")
+            temporary = setup_state_path.with_suffix(".tmp")
+            temporary.write_text(_json.dumps(setup_state), encoding="utf-8")
+            temporary.replace(setup_state_path)
         except OSError:
             pass
 
     @app.get("/api/settings")
     def get_settings():
-        from .settings import load_settings, model_status, public_settings
+        from .settings import load_settings, public_settings
 
-        saved = load_settings(data_dir)
-        status = model_status()
-        downloading = model_state["state"] == "downloading"
-        return {
-            **public_settings(saved),
-            "model": {
-                **status,
-                "state": model_state["state"],
-                "message": model_state["message"],
-                "downloaded_bytes": max(status["size_bytes"] - model_state["baseline_bytes"], 0) if downloading else status["size_bytes"],
-            },
-            "setup": setup_state,
-        }
+        return {**public_settings(load_settings(data_dir)), "model": {**model_status(), **model_state},
+                "setup": setup_state.copy()}
 
     @app.post("/api/settings")
     def update_settings(body: SettingsIn):
@@ -358,66 +357,69 @@ def create_app(engine: SearchEngine | None = None, db_path: Path = config.DB_PAT
 
     @app.post("/api/model/download")
     def download_model():
-        import threading
+        from .model_store import download
+        from .settings import model_cache_dir
 
-        from .settings import model_status
-
-        if model_status()["downloaded"]:
-            return {"ok": True, "state": "done", "message": "Model already downloaded."}
-        if model_state["state"] == "downloading":
-            raise HTTPException(status_code=409, detail="model download already running")
-        model_state.update(state="downloading", message="Downloading search model…", baseline_bytes=model_status()["size_bytes"])
+        with job_lock:
+            if model_state["state"] == "downloading":
+                raise HTTPException(status_code=409, detail="Model download already running.")
+            if model_status()["downloaded"]:
+                return {"ok": True, "state": "done"}
+            model_state.update(state="downloading", message="Downloading and checking each file…")
 
         def job():
             try:
-                from huggingface_hub import snapshot_download
-
-                snapshot_download(repo_id=config.PRIMARY_MODEL_ID, revision=config.PRIMARY_MODEL_REVISION)
-                model_state.update(state="done", message="Model downloaded.")
+                download(model_cache_dir())
+                model_state.update(state="done", message="All eight files verified.")
             except Exception as exc:
-                model_state.update(state="error", message=str(exc)[:500])
+                model_state.update(state="error", message=f"{str(exc)[:200]} Check your connection and disk space, then retry.")
 
         threading.Thread(target=job, daemon=True).start()
         return {"ok": True, "state": "downloading"}
 
     @app.get("/api/setup/status")
     def setup_status():
-        return setup_state
+        return setup_state.copy()
 
     @app.post("/api/setup/index")
     def setup_index(body: SetupIn):
-        import threading
-
         root = Path(body.root.strip())
-        if not root.is_dir():
-            raise HTTPException(status_code=400, detail=f"folder not found: {root}")
-        if setup_state["state"] in ("inventory", "indexing"):
-            raise HTTPException(status_code=409, detail="indexing already running")
+        if not root.is_absolute() or not root.is_dir():
+            raise HTTPException(status_code=400, detail="Choose an existing folder using its full path.")
+        with job_lock:
+            require_ready()
+            setup_state.update(state="inventory", root=str(root), message="Scanning files…", current=0, total=0)
+            save_setup_state()
 
         def job():
-            from .embed import run_index
+            from .embed import load_clap, run_index
             from .inventory import run_inventory
             from .settings import load_settings
 
             try:
-                setup_state.update(state="inventory", root=str(root), message="Scanning files…", current=0, total=0)
-                save_setup_state()
+                engine._matrix = None
+                engine._lyric_idx = None
+                engine._lyric_vecs = None
+                engine._dense_cache.clear()
                 counts = run_inventory(
                     db_path, root,
                     progress=lambda cur, tot, audio: (setup_state.update(current=cur, total=tot, message=f"Scanning files: {audio} audio found…"), save_setup_state()),
                 )
+                if not counts["audio"]:
+                    raise ValueError("No readable audio found. Choose a folder with WAV, MP3, FLAC or M4A files.")
                 setup_state.update(state="indexing", current=0, total=0,
-                                   message=f"Found {counts['audio']} audio files. Downloading model if needed, then embedding passages…")
+                                   message=f"Found {counts['audio']} audio files. Loading the local search model…")
                 save_setup_state()
+                if engine._model is None:
+                    engine._model = load_clap(config.PRIMARY_MODEL_ID, config.PRIMARY_MODEL_REVISION,
+                                              device_pref=load_settings(data_dir)["device"])
                 result = run_index(
                     db_path, config.PRIMARY_MODEL_ID, config.PRIMARY_MODEL_REVISION, all_tracks=True,
-                    device_pref=load_settings(data_dir)["device"],
+                    loaded_model=engine._model,
                     progress=lambda cur, tot, wins: (setup_state.update(current=cur, total=tot, message=f"Embedding track {cur} of {tot} ({wins} passages)…"), save_setup_state()),
                 )
-                engine._matrix = None  # force reload of the grown index
-                engine._lyric_vecs = None
-                engine._lyric_idx = None
-                setup_state.update(state="done", message=f"Indexed {result['windows_embedded']} passages on {result['device']}.")
+                setup_state.update(state="done", message=f"Added {result['windows_embedded']} passages on {result['device']}. "
+                                   f"Skipped {counts['failed'] + counts['skipped']} files.")
                 save_setup_state()
             except Exception as exc:  # surfaced to the UI, not swallowed
                 setup_state.update(state="error", message=str(exc)[:500])
@@ -428,6 +430,7 @@ def create_app(engine: SearchEngine | None = None, db_path: Path = config.DB_PAT
 
     @app.post("/api/refine")
     def refine(body: RefineIn):
+        require_ready()
         if not hasattr(engine, "refine_passage"):
             raise HTTPException(status_code=501, detail="refine not available")
         return engine.refine_passage(body.query.strip(), body.track_id)
@@ -435,13 +438,9 @@ def create_app(engine: SearchEngine | None = None, db_path: Path = config.DB_PAT
     @app.post("/api/search")
     def search(body: SearchIn):
         from .provider import get_provider, interpretation_to_json, query_hash
-        from .settings import load_settings, model_status
+        from .settings import load_settings
 
-        if require_model_download and not model_status()["downloaded"]:
-            raise HTTPException(
-                status_code=409,
-                detail="Search model is not downloaded yet. Open Settings on this page and download it first.",
-            )
+        require_ready()
         saved = load_settings(data_dir)
         try:
             provider = get_provider(body.interpretation, api_key=saved["meta_api_key"] or None)
@@ -471,6 +470,7 @@ def create_app(engine: SearchEngine | None = None, db_path: Path = config.DB_PAT
                 "track_id": r["track_id"],
                 "window_id": r["window_id"],
                 "file_name": Path(r["path"]).name,
+                "source_path": r["path"],
                 "rel_path": r["rel_path"],
                 "start_seconds": r["start_seconds"],
                 "end_seconds": r["end_seconds"],
@@ -509,6 +509,33 @@ def create_app(engine: SearchEngine | None = None, db_path: Path = config.DB_PAT
         # start mid-track at the matched passage.
         media = mimetypes.guess_type(row["path"])[0] or "application/octet-stream"
         return FileResponse(row["path"], media_type=media)
+
+    @app.post("/api/reveal/{track_id}")
+    def reveal(track_id: int):
+        import sys
+
+        if sys.platform != "win32":
+            raise HTTPException(status_code=409, detail="Show in Explorer requires Windows.")
+        conn = dbmod.connect(db_path)
+        row = conn.execute("SELECT path FROM tracks WHERE id=? AND status='ok'", (track_id,)).fetchone()
+        conn.close()
+        if not row or not Path(row["path"]).is_file():
+            raise HTTPException(status_code=404, detail="The source file has moved or is offline.")
+        subprocess.Popen(["explorer.exe", "/select,", row["path"]])
+        return {"ok": True}
+
+    @app.get("/api/peaks/{track_id}")
+    def peaks(track_id: int, start: float):
+        from .embed import decode_window
+
+        conn = dbmod.connect(db_path)
+        track = conn.execute("SELECT path, duration_seconds FROM tracks WHERE id=?", (track_id,)).fetchone()
+        conn.close()
+        if not track or not 0 <= start < track["duration_seconds"] or not Path(track["path"]).is_file():
+            raise HTTPException(status_code=404, detail="Passage not found.")
+        audio = decode_window(Path(track["path"]), start)
+        levels = np.abs(audio.reshape(240, -1)).max(axis=1)
+        return (levels / max(float(levels.max()), 0.001)).tolist()
 
     @app.post("/api/feedback")
     def feedback(body: FeedbackIn):

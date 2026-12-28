@@ -56,25 +56,6 @@ def model_cache_dir() -> Path:
 
 
 def model_status(cache_dir: Path | None = None) -> dict:
-    """Whether the pinned CLAP checkpoint is on disk, and how big it is."""
-    cache = cache_dir or model_cache_dir()
-    repo = cache / ("models--" + config.PRIMARY_MODEL_ID.replace("/", "--"))
-    snapshot = repo / "snapshots" / config.PRIMARY_MODEL_REVISION
-    size = 0
-    weights = False
-    if snapshot.exists():
-        for f in snapshot.rglob("*"):
-            if f.is_file():
-                try:
-                    real_size = f.resolve().stat().st_size
-                    size += real_size
-                    if f.suffix in (".bin", ".safetensors") and real_size > 100_000_000:
-                        weights = True
-                except OSError:
-                    continue
-    return {
-        "model": config.PRIMARY_MODEL_ID,
-        "revision": config.PRIMARY_MODEL_REVISION,
-        "downloaded": weights,
-        "size_bytes": size,
-    }
+    from .model_store import inspect
+
+    return inspect(cache_dir or model_cache_dir())

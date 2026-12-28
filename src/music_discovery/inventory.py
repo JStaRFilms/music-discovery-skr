@@ -12,12 +12,13 @@ CANDIDATE_SUFFIXES = {".wav", ".mp3", ".aif", ".aiff", ".m4a", ".flac", ".ogg", 
 
 def probe(path: Path) -> dict | None:
     cmd = [
-        "ffprobe", "-v", "error",
+        "ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
         "-show_entries", "stream=codec_type,codec_name,sample_rate,channels:format=duration",
         "-of", "json", "--", str(path),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception as exc:
         return {"error": str(exc)}
     if proc.returncode != 0:
@@ -63,12 +64,19 @@ def run_inventory(db_path: Path, root: Path, collection: str = "music", progress
             status, error, dur = "failed", info["error"], None
             codec = sr = ch = None
         else:
-            counts["audio"] += 1
             status, error = "ok", None
             dur, codec, sr, ch = info["duration"], info["codec"], info["sample_rate"], info["channels"]
             if not dur or dur <= 0:
                 status, error = "failed", "zero or missing duration"
                 counts["failed"] += 1
+            else:
+                counts["audio"] += 1
+        previous = conn.execute("SELECT id,size_bytes,mtime FROM tracks WHERE path=?", (str(path),)).fetchone()
+        if previous and (previous["size_bytes"], previous["mtime"]) != (stat.st_size, stat.st_mtime):
+            # A file replaced at the same path needs fresh windows and vectors.
+            conn.execute("DELETE FROM embeddings WHERE window_id IN (SELECT id FROM windows WHERE track_id=?)",
+                         (previous["id"],))
+            conn.execute("UPDATE windows SET lyric_trusted=0 WHERE track_id=?", (previous["id"],))
         conn.execute(
             """INSERT INTO tracks(collection,path,rel_path,source_folder,size_bytes,mtime,duration_seconds,codec,sample_rate,channels,status,error)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)

@@ -14,7 +14,7 @@ def load_matrix(db_path: Path, model_id: str, revision: str, kind: str | None = 
     rows = conn.execute(
         f"""SELECT e.row_index, e.window_id, w.track_id, w.start_seconds, w.end_seconds, t.path, t.rel_path
            FROM embeddings e JOIN windows w ON w.id=e.window_id JOIN tracks t ON t.id=w.track_id
-           WHERE e.model_id=? AND e.model_revision=?{kind_sql} ORDER BY e.row_index""",
+           WHERE t.status='ok' AND e.model_id=? AND e.model_revision=?{kind_sql} ORDER BY e.row_index""",
         params,
     ).fetchall()
     conn.close()
