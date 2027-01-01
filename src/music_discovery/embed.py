@@ -32,11 +32,11 @@ TARGET_SAMPLES = SAMPLE_RATE * WINDOW_SECONDS
 
 def decode_window(path: Path, start: float, seconds: float = WINDOW_SECONDS) -> np.ndarray:
     cmd = [
-        "ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{seconds:.3f}",
+        "ffmpeg", "-v", "error", "-protocol_whitelist", "file,pipe", "-ss", f"{start:.3f}", "-t", f"{seconds:.3f}",
         "-i", str(path), "-ac", "1", "-ar", str(SAMPLE_RATE),
         "-f", "f32le", "-acodec", "pcm_f32le", "-",
     ]
-    proc = subprocess.run(cmd, capture_output=True, timeout=120)
+    proc = subprocess.run(cmd, capture_output=True, timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or b"ffmpeg decode failed").decode("utf-8", "replace")[:500])
     audio = np.frombuffer(proc.stdout, dtype=np.float32).copy()
@@ -59,9 +59,17 @@ def load_clap(model_id: str, revision: str, device_pref: str = "auto"):
     from transformers import AutoProcessor, ClapModel
 
     device = resolve_device(device_pref, torch.cuda.is_available())
-    model = ClapModel.from_pretrained(model_id, revision=revision).to(device)
+    if device == "cpu":
+        torch.set_num_threads(min(4, torch.get_num_threads()))
+    from .config import PRIMARY_MODEL_ID, PRIMARY_MODEL_REVISION
+    from .model_store import snapshot
+    from .settings import model_cache_dir
+
+    local = (model_id, revision) == (PRIMARY_MODEL_ID, PRIMARY_MODEL_REVISION)
+    source = str(snapshot(model_cache_dir())) if local else model_id
+    model = ClapModel.from_pretrained(source, revision=revision, local_files_only=local).to(device)
     model.eval()
-    processor = AutoProcessor.from_pretrained(model_id, revision=revision)
+    processor = AutoProcessor.from_pretrained(source, revision=revision, local_files_only=local)
     return model, processor, device
 
 
@@ -97,7 +105,7 @@ def embed_audio(model, processor, device: str, waves: list[np.ndarray]) -> np.nd
 
 
 def run_index(db_path: Path, model_id: str, revision: str, limit_tracks: int | None = None, batch: int = 4,
-              kind: str = "sparse", all_tracks: bool = False, device_pref: str = "auto", progress=None) -> dict:
+              kind: str = "sparse", all_tracks: bool = False, device_pref: str = "auto", progress=None, loaded_model=None) -> dict:
     conn = dbmod.connect(db_path)
     where = "status='ok'" if all_tracks else "selected=1 AND status='ok'"
     tracks = conn.execute(f"SELECT * FROM tracks WHERE {where} ORDER BY id").fetchall()
@@ -115,7 +123,7 @@ def run_index(db_path: Path, model_id: str, revision: str, limit_tracks: int | N
     )
     conn.commit()
 
-    model, processor, device = load_clap(model_id, revision, device_pref=device_pref)
+    model, processor, device = loaded_model or load_clap(model_id, revision, device_pref=device_pref)
     started = time.time()
     n_windows = 0
     for done_tracks, track in enumerate(tracks):
@@ -151,9 +159,10 @@ def run_index(db_path: Path, model_id: str, revision: str, limit_tracks: int | N
                 )
                 next_row += 1
                 n_windows += 1
-        conn.commit()
-        if rows:
+        # Publish vectors first: a crash may leave unused rows, never missing ones.
+        if win_ids:
             save_checkpoint(rows, out_path)
+        conn.commit()
         if progress:
             progress(done_tracks + 1, len(tracks), n_windows)
         print(f"indexed track {track['id']} windows+={len(waves)} total_rows={next_row}", flush=True)

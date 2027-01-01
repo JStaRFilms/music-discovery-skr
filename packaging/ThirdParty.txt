@@ -1,0 +1,15 @@
+Music Discovery — local evaluation build, not for redistribution
+
+This application uses the separate FFmpeg and ffprobe command-line programs
+from the Gyan.dev FFmpeg 8.0 full build, unmodified (GPL v3 or later).
+Copyright the FFmpeg developers. See tools/COPYING.GPLv3.
+https://www.gyan.dev/ffmpeg/builds/  https://ffmpeg.org/download.html
+
+The Python license is in runtime/LICENSE.txt. Python package metadata and
+license files are under runtime/p. React, React DOM, Scheduler and WebView2
+license files are included alongside this file. Microsoft Visual C++ runtime
+libraries are provided under Microsoft's redistributable terms.
+
+Search uses LAION larger_clap_music_and_speech (Apache-2.0) downloaded
+separately with permission from the listener. The installer contains no
+model, audio, library database or account credentials.
